@@ -128,6 +128,7 @@ SLI/
 - Phrase-level ISL / ASL sign classes (see `backend/class_labels.txt`; regenerated on every training run to match `data/`).
 - Multi-language translation (9 languages)
 - Optional browser voice output for stable detections
+- Confidence gating (default 0.7) and temporal smoothing to reduce flicker
 - Detection history tracking
 - FastAPI backend with REST API (`/predict` accepts `min_confidence` 0–1)
 - React frontend with TailwindCSS
@@ -171,6 +172,12 @@ taskkill /PID <pid> /F
 ```bash
 python ML/train_efficientnetv2.py
 ```
+
+**Unstable or flickering predictions:**
+- Ensure consistent lighting and keep hands centered in frame.
+- Default confidence threshold is 0.7; raise the slider in the UI if needed.
+- For WebRTC, adjust `WEBRTC_MIN_CONFIDENCE` in `backend/.env`.
+- The backend smooths probabilities over recent frames; hold a sign steady for 1–2 seconds.
 
 **Empty `data/` or “no class folders” before training:**
 ```bash
