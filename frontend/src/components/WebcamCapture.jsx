@@ -2,6 +2,7 @@ import React, { useRef, useState, useCallback, useEffect, useLayoutEffect } from
 import Webcam from 'react-webcam';
 import axios from 'axios';
 import { MP_HAND_CONNECTIONS } from '../utils/mpHandConnections';
+import { DETECTING_PHRASE } from '../utils/signSpeech';
 
 /**
  * Map normalized image coords (0–1) to canvas pixels for CSS object-fit: cover.
@@ -17,6 +18,12 @@ function mapNormToCanvasIntrinsic(nx, ny, vw, vh, cw, ch) {
   return [nx * vw * scale + ox, ny * vh * scale + oy];
 }
 
+const CAPTURE_WIDTH = 320;
+const JPEG_QUALITY = 0.6;
+const POLL_INTERVAL_MS = 300;
+const PROCESSING_INDICATOR_DELAY_MS = 200;
+const STABLE_FRAMES = 2;
+
 const WebcamCapture = ({
   onDetection,
   isActive,
@@ -27,33 +34,125 @@ const WebcamCapture = ({
   /** @type {{ bbox: number[], landmarks: [number, number][] | null } | null} */
   handOverlay = null,
 }) => {
-  const [confidenceThreshold, setConfidenceThreshold] = useState(0.6);
+  const [confidenceThreshold, setConfidenceThreshold] = useState(0.7);
+  const [isProcessing, setIsProcessing] = useState(false);
   const webcamRef = useRef(null);
   const overlayWrapRef = useRef(null);
   const overlayCanvasRef = useRef(null);
+  const offscreenCanvasRef = useRef(null);
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState(null);
   const [lastCapture, setLastCapture] = useState(null);
   const [capturesPerSec, setCapturesPerSec] = useState(0);
-  const intervalRef = useRef(null);
   const fpsTickRef = useRef(0);
   const fpsIntervalRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const sessionRef = useRef(0);
+  const lastCaptureUiRef = useRef(0);
+  const processingTimerRef = useRef(null);
+  const stableRef = useRef({ phrase: null, count: 0, lastEmitted: null, lastConfidence: 0 });
+
+  useEffect(() => {
+    sessionRef.current += 1;
+  }, [capturing, isActive, useRestPolling]);
+
+  useEffect(() => () => {
+    if (processingTimerRef.current) {
+      globalThis.clearTimeout(processingTimerRef.current);
+      processingTimerRef.current = null;
+    }
+  }, []);
+
+  const startProcessingTimer = useCallback(() => {
+    if (processingTimerRef.current) return;
+    processingTimerRef.current = globalThis.setTimeout(() => {
+      processingTimerRef.current = null;
+      setIsProcessing(true);
+    }, PROCESSING_INDICATOR_DELAY_MS);
+  }, []);
+
+  const stopProcessingTimer = useCallback(() => {
+    if (processingTimerRef.current) {
+      globalThis.clearTimeout(processingTimerRef.current);
+      processingTimerRef.current = null;
+    }
+    setIsProcessing(false);
+  }, []);
+
+  const getFrameDataUrl = useCallback(() => {
+    if (typeof document === 'undefined') return null;
+    const video = webcamRef.current?.video;
+    if (!video || video.readyState < 2) return null;
+    const vw = video.videoWidth || video.clientWidth || 640;
+    const vh = video.videoHeight || video.clientHeight || 480;
+    if (!vw || !vh) return null;
+    const targetW = Math.min(CAPTURE_WIDTH, vw);
+    const targetH = Math.max(1, Math.round((vh / vw) * targetW));
+    const canvas = offscreenCanvasRef.current || document.createElement('canvas');
+    offscreenCanvasRef.current = canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    canvas.width = targetW;
+    canvas.height = targetH;
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+  }, []);
+
+  const emitDetection = useCallback(
+    (payload) => {
+      if (!payload) return;
+      const phrase = payload.phrase || '';
+
+      if (!phrase || phrase === DETECTING_PHRASE) {
+        if (stableRef.current.lastEmitted !== DETECTING_PHRASE) {
+          stableRef.current = { phrase: null, count: 0, lastEmitted: DETECTING_PHRASE, lastConfidence: 0 };
+          onDetection(payload);
+        } else {
+          stableRef.current.phrase = null;
+          stableRef.current.count = 0;
+        }
+        return;
+      }
+
+      if (stableRef.current.phrase !== phrase) {
+        stableRef.current.phrase = phrase;
+        stableRef.current.count = 1;
+        return;
+      }
+
+      stableRef.current.count += 1;
+      if (stableRef.current.count < STABLE_FRAMES) return;
+
+      const nextConfidence = Number(payload.confidence) || 0;
+      const delta = Math.abs(nextConfidence - (stableRef.current.lastConfidence || 0));
+      const shouldEmit = stableRef.current.lastEmitted !== phrase || delta >= 0.05;
+
+      if (!shouldEmit) return;
+
+      stableRef.current.lastEmitted = phrase;
+      stableRef.current.lastConfidence = nextConfidence;
+      onDetection(payload);
+    },
+    [onDetection]
+  );
   const captureAndPredict = useCallback(async () => {
     if (typeof document !== 'undefined' && document.hidden) {
       return;
     }
-    if (!webcamRef.current || !isActive) {
+    if (!webcamRef.current || !isActive || !capturing || !useRestPolling) {
       return;
     }
+    if (inFlightRef.current) return;
+
+    const sessionId = sessionRef.current;
+    inFlightRef.current = true;
+    startProcessingTimer();
 
     try {
-      const imageSrc = webcamRef.current.getScreenshot();
+      const imageSrc = getFrameDataUrl() || webcamRef.current.getScreenshot();
       if (!imageSrc) {
         return;
       }
-
-      setLastCapture(Date.now());
-      fpsTickRef.current += 1;
 
       const base64Image = imageSrc.replace(/^data:image\/\w+;base64,/, '');
 
@@ -64,15 +163,25 @@ const WebcamCapture = ({
           top_k: 3,
           min_confidence: confidenceThreshold,
         },
-        { timeout: 5000 }
+        { timeout: 6000 }
       );
+
+      if (sessionId !== sessionRef.current || !capturing || !isActive) {
+        return;
+      }
 
       if (response.data && response.data.predictions) {
         const pred = response.data.prediction;
         const confPercent = Number(response.data.confidence) || 0;
         const confidence01 = confPercent / 100;
+        const now = Date.now();
+        if (now - lastCaptureUiRef.current >= 1000) {
+          lastCaptureUiRef.current = now;
+          setLastCapture(now);
+        }
+        fpsTickRef.current += 1;
 
-        onDetection({
+        emitDetection({
           phrase: pred,
           confidence: confidence01,
           allPredictions: response.data.predictions,
@@ -83,10 +192,25 @@ const WebcamCapture = ({
         setError(null);
       }
     } catch (err) {
+      if (sessionId !== sessionRef.current || !capturing || !isActive) {
+        return;
+      }
       console.error('Prediction error:', err);
       setError(err.response?.data?.detail || err.message || 'Failed to detect sign');
+    } finally {
+      stopProcessingTimer();
+      inFlightRef.current = false;
     }
-  }, [isActive, onDetection, confidenceThreshold]);
+  }, [
+    capturing,
+    confidenceThreshold,
+    emitDetection,
+    getFrameDataUrl,
+    isActive,
+    startProcessingTimer,
+    stopProcessingTimer,
+    useRestPolling,
+  ]);
 
   useEffect(() => {
     onCapturingChange?.(capturing);
@@ -94,14 +218,27 @@ const WebcamCapture = ({
 
   useEffect(() => {
     if (!isActive || !capturing || !useRestPolling) {
-      if (intervalRef.current) clearInterval(intervalRef.current);
       if (fpsIntervalRef.current) clearInterval(fpsIntervalRef.current);
       return undefined;
     }
 
-    intervalRef.current = setInterval(() => {
-      captureAndPredict();
-    }, 250);
+    let cancelled = false;
+    fpsTickRef.current = 0;
+    setCapturesPerSec(0);
+
+    const loop = async () => {
+      while (!cancelled) {
+        const started = Date.now();
+        await captureAndPredict();
+        const elapsed = Date.now() - started;
+        const delay = Math.max(0, POLL_INTERVAL_MS - elapsed);
+        if (delay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    };
+
+    void loop();
 
     fpsIntervalRef.current = setInterval(() => {
       const n = fpsTickRef.current;
@@ -111,7 +248,7 @@ const WebcamCapture = ({
     }, 1000);
 
     return () => {
-      clearInterval(intervalRef.current);
+      cancelled = true;
       clearInterval(fpsIntervalRef.current);
     };
   }, [isActive, capturing, useRestPolling, captureAndPredict, onFpsSample]);
@@ -216,9 +353,13 @@ const WebcamCapture = ({
   }, [capturing, handOverlay, useRestPolling]);
 
   const toggleCapture = () => {
-    setCapturing(!capturing);
-    if (!capturing) {
+    const next = !capturing;
+    setCapturing(next);
+    if (next) {
       setError(null);
+      stableRef.current = { phrase: null, count: 0, lastEmitted: null, lastConfidence: 0 };
+    } else {
+      stopProcessingTimer();
     }
   };
 
@@ -230,6 +371,7 @@ const WebcamCapture = ({
             ref={webcamRef}
             audio={false}
             screenshotFormat="image/jpeg"
+            screenshotQuality={JPEG_QUALITY}
             videoConstraints={{
               width: 640,
               height: 480,
@@ -284,7 +426,7 @@ const WebcamCapture = ({
             <button
               type="button"
               onClick={captureAndPredict}
-              disabled={!isActive}
+              disabled={!isActive || isProcessing}
               className="px-6 py-3 bg-gray-700 hover:bg-gray-600 text-white rounded-xl font-semibold transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               📸 Capture Frame
@@ -315,6 +457,9 @@ const WebcamCapture = ({
             </div>
             {capturing && (
               <span className="text-gray-400">~{capturesPerSec}/s captures</span>
+            )}
+            {capturing && isProcessing && (
+              <span className="text-gray-400">Processing...</span>
             )}
             {lastCapture && (
               <span>Last: {new Date(lastCapture).toLocaleTimeString()}</span>

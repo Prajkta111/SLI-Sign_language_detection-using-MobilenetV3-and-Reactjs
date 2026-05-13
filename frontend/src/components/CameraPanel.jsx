@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import WebcamCapture from './WebcamCapture';
 import { startWebRtcSession } from '../services/webrtcClient';
+import { DETECTING_PHRASE } from '../utils/signSpeech';
 
 /**
  * Orchestrates WebRTC vs REST: on detection start, try WebRTC; on failure or disconnect, REST polling resumes.
@@ -12,6 +13,45 @@ const CameraPanel = ({ onDetection, isActive, transport, onTransportChange, onFp
   const startGenRef = useRef(0);
   const [useRestPolling, setUseRestPolling] = useState(true);
   const [handOverlay, setHandOverlay] = useState(null);
+  const stableRef = useRef({ phrase: null, count: 0, lastEmitted: null, lastConfidence: 0 });
+
+  const emitStableDetection = useCallback(
+    (payload) => {
+      if (!payload) return;
+      const phrase = payload.phrase || '';
+
+      if (!phrase || phrase === DETECTING_PHRASE) {
+        if (stableRef.current.lastEmitted !== DETECTING_PHRASE) {
+          stableRef.current = { phrase: null, count: 0, lastEmitted: DETECTING_PHRASE, lastConfidence: 0 };
+          onDetection(payload);
+        } else {
+          stableRef.current.phrase = null;
+          stableRef.current.count = 0;
+        }
+        return;
+      }
+
+      if (stableRef.current.phrase !== phrase) {
+        stableRef.current.phrase = phrase;
+        stableRef.current.count = 1;
+        return;
+      }
+
+      stableRef.current.count += 1;
+      if (stableRef.current.count < 2) return;
+
+      const nextConfidence = Number(payload.confidence) || 0;
+      const delta = Math.abs(nextConfidence - (stableRef.current.lastConfidence || 0));
+      const shouldEmit = stableRef.current.lastEmitted !== phrase || delta >= 0.05;
+
+      if (!shouldEmit) return;
+
+      stableRef.current.lastEmitted = phrase;
+      stableRef.current.lastConfidence = nextConfidence;
+      onDetection(payload);
+    },
+    [onDetection]
+  );
 
   const stopWebRtc = useCallback(() => {
     try {
@@ -20,6 +60,7 @@ const CameraPanel = ({ onDetection, isActive, transport, onTransportChange, onFp
       /* ignore */
     }
     sessionRef.current = null;
+    stableRef.current = { phrase: null, count: 0, lastEmitted: null, lastConfidence: 0 };
     setUseRestPolling(true);
     onTransportChange?.('rest');
   }, [onTransportChange]);
@@ -37,7 +78,7 @@ const CameraPanel = ({ onDetection, isActive, transport, onTransportChange, onFp
       } else {
         setHandOverlay(null);
       }
-      onDetection({
+      emitStableDetection({
         phrase: msg.prediction,
         confidence: confidence01,
         allPredictions: Array.isArray(msg.predictions) ? msg.predictions : [],
@@ -46,7 +87,7 @@ const CameraPanel = ({ onDetection, isActive, transport, onTransportChange, onFp
         minConfidence: undefined,
       });
     },
-    [onDetection]
+    [emitStableDetection]
   );
 
   const handleCapturingChange = useCallback(

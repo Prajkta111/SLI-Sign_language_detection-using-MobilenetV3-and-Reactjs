@@ -10,7 +10,7 @@ const empty = {
 };
 
 describe('computeVoiceTrigger', () => {
-  it('resets on Detecting...', () => {
+  it('resets on No sign detected', () => {
     const prev = { streak: 2, candidate: 'hello', lastSpokenText: 'x', speakNow: false, textToSpeak: null };
     const out = computeVoiceTrigger(prev, DETECTING_PHRASE);
     expect(out.streak).toBe(0);

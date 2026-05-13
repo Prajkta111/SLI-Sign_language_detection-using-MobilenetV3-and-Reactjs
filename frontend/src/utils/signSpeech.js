@@ -1,9 +1,9 @@
 /**
  * Stable phrase detection for TTS: require consecutive identical accepted phrases.
- * Resets when input is empty or "Detecting...".
+ * Resets when input is empty or "No sign detected".
  */
 
-export const DETECTING_PHRASE = 'Detecting...';
+export const DETECTING_PHRASE = 'No sign detected';
 
 export function computeVoiceTrigger(prev, phrase, options = {}) {
   const requiredStreak = options.requiredStreak ?? 2;

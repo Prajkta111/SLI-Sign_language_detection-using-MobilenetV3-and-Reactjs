@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DETECTING_PHRASE } from '../utils/signSpeech';
 import { canSpeakDetection, createTtsService } from './ttsService';
 
 describe('ttsService', () => {
@@ -10,7 +11,7 @@ describe('ttsService', () => {
   it('only allows speech for accepted detections at or above 0.95 confidence', () => {
     expect(canSpeakDetection({ text: 'hello', confidence: 0.949 })).toBe(false);
     expect(canSpeakDetection({ text: 'hello', confidence: 0.95 })).toBe(true);
-    expect(canSpeakDetection({ text: 'Detecting...', confidence: 1 })).toBe(false);
+    expect(canSpeakDetection({ text: DETECTING_PHRASE, confidence: 1 })).toBe(false);
     expect(canSpeakDetection({ text: '', confidence: 1 })).toBe(false);
   });
 
