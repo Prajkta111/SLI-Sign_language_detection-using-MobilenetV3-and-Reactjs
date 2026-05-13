@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # Global model instance
 model_instance = None
 
+DEFAULT_MIN_CONFIDENCE = 0.7
+NO_SIGN_LABEL = "No sign detected"
+
 
 def parse_allowed_origins() -> List[str]:
     raw = os.getenv("ALLOWED_ORIGINS", "*").strip()
@@ -44,10 +47,10 @@ class PredictionRequest(BaseModel):
     image: str = Field(..., description="Base64-encoded image data")
     top_k: Optional[int] = Field(default=5, ge=1, le=10, description="Number of top predictions to return")
     min_confidence: Optional[float] = Field(
-        default=0.6,
+        default=DEFAULT_MIN_CONFIDENCE,
         ge=0.0,
         le=1.0,
-        description="Minimum top-1 confidence (0-1) to accept a class; below this returns Detecting...",
+        description="Minimum top-1 confidence (0-1) to accept a class; below this returns No sign detected.",
     )
     
     @validator('image')
@@ -78,7 +81,7 @@ class PredictionResponse(BaseModel):
     confidence: float  # 0-100 when accepted; 0 when below min_confidence
     predictions: list[Prediction]
     processing_time_ms: float
-    min_confidence: float = Field(default=0.6, description="Threshold used for this response (0-1)")
+    min_confidence: float = Field(default=DEFAULT_MIN_CONFIDENCE, description="Threshold used for this response (0-1)")
 
 
 class HealthResponse(BaseModel):
@@ -227,10 +230,10 @@ async def predict_sign(request: PredictionRequest):
         # Calculate processing time
         processing_time = (time.time() - start_time) * 1000  # Convert to ms
         
-        min_conf = float(request.min_confidence if request.min_confidence is not None else 0.6)
+        min_conf = float(request.min_confidence if request.min_confidence is not None else DEFAULT_MIN_CONFIDENCE)
         top = predictions[0]
         if top['confidence'] < min_conf:
-            pred_label = "Detecting..."
+            pred_label = NO_SIGN_LABEL
             pred_conf_percent = 0.0
         else:
             pred_label = top['class']

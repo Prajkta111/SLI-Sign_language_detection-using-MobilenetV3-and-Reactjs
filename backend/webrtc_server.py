@@ -120,8 +120,8 @@ def register_webrtc(app: FastAPI, get_model: Callable[[], Any]) -> None:
                                             arr = arr2
                                     preds = model.predict_top_k(arr, k=3)
                                     top = preds[0]
-                                    min_conf = float(os.getenv("WEBRTC_MIN_CONFIDENCE", "0.6"))
-                                    pred_label = "Detecting..."
+                                    min_conf = float(os.getenv("WEBRTC_MIN_CONFIDENCE", "0.7"))
+                                    pred_label = "No sign detected"
                                     pred_conf_percent = 0.0
                                     if top["confidence"] >= min_conf:
                                         pred_label = top["class"]
